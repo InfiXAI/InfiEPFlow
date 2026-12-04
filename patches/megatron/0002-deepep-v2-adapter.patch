@@ -1,0 +1,60 @@
+diff --git a/megatron/core/transformer/moe/token_dispatcher.py b/megatron/core/transformer/moe/token_dispatcher.py
+--- a/megatron/core/transformer/moe/token_dispatcher.py
++++ b/megatron/core/transformer/moe/token_dispatcher.py
+@@ -1353,6 +1353,13 @@
+                 config=self.config,
+             )
+             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
++        elif self.config.moe_flex_dispatcher_backend == "deepep_v2":
++            from infiepflow.integrations.megatron.dispatcher_v2 import DeepEPV2Manager
++            self._comm_manager = DeepEPV2Manager(
++                group=self.tp_ep_group, num_local_experts=self.num_local_experts,
++                router_topk=self.tp_size * self.config.moe_router_topk,
++                num_experts=self.tp_size * self.config.num_moe_experts, config=self.config)
++            self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
+         elif self.config.moe_flex_dispatcher_backend == "hybridep":
+             self._comm_manager = _HybridEPManager(
+                 group=self.tp_ep_group,
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -685,10 +685,10 @@
+     moe_enable_deepep: bool = False
+     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
+ 
+-    moe_flex_dispatcher_backend: Literal['deepep', 'hybridep'] = "deepep"
++    moe_flex_dispatcher_backend: Literal['deepep', 'hybridep', 'deepep_v2'] = "deepep"
+-    """[Experimental] The backend to use for flex token dispatcher. The default is "deepep".
+-    Options are "deepep" and "hybridep". Currently only "hybridep" backend supports 
+-    the MNNVL case."""
++    """Flex token dispatcher backend. The default is "deepep".
++    Options are "deepep", "hybridep", and "deepep_v2".
++    Use "hybridep" for MNNVL."""
+ 
+     moe_per_layer_logging: bool = False
+     """Enable per-layer logging for MoE, currently supports auxiliary loss and z loss."""
+@@ -724,6 +724,11 @@
+ 
+     moe_latent_size: Optional[int] = None
+     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
++
++    moe_deepep_v2_max_tokens_per_rank: int = 0
++    """Zero negotiates the fixed source-token capacity at buffer construction."""
++    moe_deepep_v2_route_order: Literal['v1', 'topk'] = 'v1'
++    """Preserve current rank/local-expert reduction order by default."""
+ 
+     moe_deepep_num_sms: int = 20
+     """Number of SMs to use for DeepEP."""
+diff --git a/megatron/core/transformer/moe/fused_a2a.py b/megatron/core/transformer/moe/fused_a2a.py
+--- a/megatron/core/transformer/moe/fused_a2a.py
++++ b/megatron/core/transformer/moe/fused_a2a.py
+@@ -7,7 +7,8 @@
+ 
+ try:
+     from deep_ep import Buffer
+-    from deep_ep.utils import EventHandle, EventOverlap
++    from deep_ep.utils import EventHandle
++    from deep_ep.utils.event import EventOverlap
+ 
+     HAVE_DEEP_EP = True
+ except ImportError:

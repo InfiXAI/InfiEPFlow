@@ -1,0 +1,101 @@
+diff --git a/csrc/elastic/buffer.hpp b/csrc/elastic/buffer.hpp
+index 0700646..265b960 100644
+--- a/csrc/elastic/buffer.hpp
++++ b/csrc/elastic/buffer.hpp
+@@ -86,7 +86,7 @@ public:
+                   const bool& prefer_overlap_with_compute,
+                   const int& sl_idx, const int& num_allocated_qps,
+                   const int& num_cpu_timeout_secs, const int& num_gpu_timeout_secs,
+-                  const bool& explicitly_destroy):
++                  const bool& explicitly_destroy, const bool& skip_intranode_gin = false):
+         num_buffer_bytes(num_buffer_bytes),
+         num_cpu_buffer_bytes(num_cpu_buffer_bytes),
+         explicitly_destroy(explicitly_destroy),
+@@ -111,7 +111,7 @@ public:
+         this->nccl_context = std::make_shared<nccl::NCCLSymmetricMemoryContext>(
+             nccl_comm, cpu_comm, num_ranks, rank_idx,
+             num_sym_bytes, num_cpu_buffer_bytes,
+-            allow_hybrid_mode, sl_idx, num_allocated_qps);
++            allow_hybrid_mode, sl_idx, num_allocated_qps, skip_intranode_gin);
+ 
+         // Verify the symmetric memory layout matches our expectations
+         EP_HOST_ASSERT(num_workspace_bytes + num_gpu_buffer_bytes == nccl_context->num_gpu_bytes);
+@@ -1346,6 +1346,7 @@ public:
+ static void register_apis(pybind11::module_& m) {
+     pybind11::class_<ElasticBuffer>(m, "ElasticBuffer")
+         .def(pybind11::init<int, int, int64_t, symmetric::cpu_comm_t, int64_t, int64_t, bool, bool, bool, int, int, int, int, bool>())
++        .def(pybind11::init<int, int, int64_t, symmetric::cpu_comm_t, int64_t, int64_t, bool, bool, bool, int, int, int, int, bool, bool>())
+         .def("destroy", &ElasticBuffer::destroy)
+         .def("get_comm_stream", &ElasticBuffer::get_comm_stream)
+         .def("get_physical_domain_size", &ElasticBuffer::get_physical_domain_size)
+diff --git a/csrc/kernels/backend/api.cuh b/csrc/kernels/backend/api.cuh
+index a36c32c..f2b1a20 100644
+--- a/csrc/kernels/backend/api.cuh
++++ b/csrc/kernels/backend/api.cuh
+@@ -82,7 +82,8 @@ public:
+                                const int& num_ranks, const int& rank_idx,
+                                const int64_t& num_bytes, const int64_t& num_cpu_bytes,
+                                const bool& allow_hybrid_mode,
+-                               const int& sl_idx, const int& num_allocated_qps);
++                               const int& sl_idx, const int& num_allocated_qps,
++                               const bool& skip_intranode_gin = false);
+ 
+     // TODO: finish this with `explicit_destroy`
+     // ~NCCLSymmetricMemoryContext();
+diff --git a/csrc/kernels/backend/nccl.cu b/csrc/kernels/backend/nccl.cu
+index f87a307..008e12a 100644
+--- a/csrc/kernels/backend/nccl.cu
++++ b/csrc/kernels/backend/nccl.cu
+@@ -63,7 +63,8 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
+                                                        const int& num_ranks, const int& rank_idx,
+                                                        const int64_t& num_bytes, const int64_t& num_cpu_bytes,
+                                                        const bool& allow_hybrid_mode,
+-                                                       const int& sl_idx, const int& num_allocated_qps):
++                                                       const int& sl_idx, const int& num_allocated_qps,
++                                                       const bool& skip_intranode_gin):
+     rank_idx(rank_idx), num_ranks(num_ranks), num_allocated_qps(num_allocated_qps) {
+     int nccl_runtime_version;
+     NCCL_CHECK(ncclGetVersion(&nccl_runtime_version));
+@@ -83,7 +84,10 @@ NCCLSymmetricMemoryContext::NCCLSymmetricMemoryContext(const int64_t& nccl_comm,
+     ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
+     NCCL_CHECK(ncclCommQueryProperties(comm, &props));
+     ncclDevCommRequirements_t reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+-    if (num_ranks > 1 and get_env("EP_DISABLE_GIN", 0) == 0) {
++    // MoE within one NVLink domain uses symmetric pointers, including its barriers.
++    // Explicit-size general buffers retain GIN; decide MoE topology by LSA, not EP size.
++    const bool needs_gin = not skip_intranode_gin or num_ranks > ncclTeamLsa(comm).nRanks;
++    if (num_ranks > 1 and needs_gin and get_env("EP_DISABLE_GIN", 0) == 0) {
+         EP_HOST_ASSERT(
+             (allow_hybrid_mode ? props.railedGinType : props.ginType) != NCCL_GIN_TYPE_NONE and
+             "NCCL GIN is unavailable. This is usually due to a network configuration issue, "
+diff --git a/deep_ep/buffers/elastic.py b/deep_ep/buffers/elastic.py
+index a2862c0..a1d0c06 100644
+--- a/deep_ep/buffers/elastic.py
++++ b/deep_ep/buffers/elastic.py
+@@ -250,6 +250,7 @@ class ElasticBuffer:
+         Arguments:
+             group: the communication group.
+             num_bytes: the total buffer size in bytes (GPU + CPU, excludes workspace), if set, overrides MoE-based calculation.
++                Explicit-size buffers retain GIN for general operations such as Engram; MoE-sized buffers skip it within one NVLink domain.
+                 Must be aligned to 2 MB (``get_elastic_buffer_alignment()``).
+             num_cpu_bytes: the number of CPU buffer bytes (e.g. for Engram storage). Must be aligned to 2 MB.
+             num_max_tokens_per_rank: the maximum number of tokens per rank, used for buffer size calculation.
+@@ -297,6 +298,9 @@ class ElasticBuffer:
+                 # NCCL exposes a better way to configure the symmetric window stride.
+                 os.environ['NCCL_WIN_STRIDE'] = str(win_stride)
+ 
++        # General buffers may use GIN even inside one NVLink domain (e.g. Engram get).
++        skip_intranode_gin = num_bytes is None and num_cpu_bytes == 0
++
+         # Create NCCL comm handle
+         self.nccl_comm_handle = get_nccl_comm_handle(group, force_new_comm=num_cpu_bytes > 0)
+ 
+@@ -351,7 +355,7 @@ class ElasticBuffer:
+                                         prefer_overlap_with_compute,
+                                         sl_idx, num_allocated_qps,
+                                         num_cpu_timeout_secs, num_gpu_timeout_secs,
+-                                        self.explicitly_destroy)
++                                        self.explicitly_destroy, skip_intranode_gin)
+ 
+         # Logical rank indices
+         self.num_scaleout_ranks, self.num_scaleup_ranks = self.get_logical_domain_size()

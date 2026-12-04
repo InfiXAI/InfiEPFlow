@@ -1,0 +1,222 @@
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -70,11 +70,33 @@
+             self.config.init_method(self.weight)
+             if self.bias is not None:
+                 self.config.init_method(self.bias)
+-        self.weight.data = self.weight.data.to(dtype=self.config.params_dtype)
++        # MiMo-style: keep router weight/bias in fp32 instead of params_dtype.
++        keep_fp32 = getattr(self.config, 'moe_router_weight_fp32', False)
++        weight_dtype = torch.float32 if keep_fp32 else self.config.params_dtype
++        self.weight.data = self.weight.data.to(dtype=weight_dtype)
+         setattr(self.weight, 'sequence_parallel', self.config.sequence_parallel)
+         if self.bias is not None:
+-            self.bias.data = self.bias.data.to(dtype=self.config.params_dtype)
++            self.bias.data = self.bias.data.to(dtype=weight_dtype)
+             setattr(self.bias, 'sequence_parallel', self.config.sequence_parallel)
++
++
++    def _apply(self, fn, recurse=True):
++        # Make router weight/bias skip the Float16Module bf16/fp16 cast: snapshot fp32 before
++        # fn, let fn run (for device moves), then restore fp32 on the new device.
++        if not getattr(self.config, 'moe_router_weight_fp32', False):
++            return super()._apply(fn, recurse)
++
++        saved = {
++            name: param.data.clone()
++            for name, param in self.named_parameters(recurse=False)
++            if name in ('weight', 'bias') and param is not None
++        }
++        result = super()._apply(fn, recurse)
++        for name, param in self.named_parameters(recurse=False):
++            if name in saved:
++                param.data = saved[name].to(device=param.device, dtype=torch.float32)
++        return result
++
+ 
+     def gating(self, input: torch.Tensor):
+         """Forward pass of the router gate.
+@@ -97,8 +119,12 @@
+             router_dtype = torch.float32
+         elif self.config.moe_router_dtype == 'fp64':
+             router_dtype = torch.float64
++        elif getattr(self.config, 'moe_router_weight_fp32', False):
++            # fp32 weight -> compute routing in fp32 too.
++            router_dtype = torch.float32
+         logits = router_gating_linear(input, self.weight, self.bias, router_dtype)
+         return logits
++
+ 
+     @abstractmethod
+     def routing(self, logits: torch.Tensor):
+@@ -212,10 +238,23 @@
+ 
+         When using bf16/fp16, the expert bias gets converted to lower precision in Float16Module.
+         We keep it in float32 to avoid routing errors when updating the expert_bias.
++
++        We also keep local_tokens_per_expert / global_tokens_per_expert in float32 for the same reason.
+         """
+         if hasattr(self, 'expert_bias') and self.expert_bias is not None:
+             if self.expert_bias.dtype != torch.float32:
+                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
++        if getattr(self, 'local_tokens_per_expert', None) is not None:
++            if self.local_tokens_per_expert.dtype != torch.float32:
++                self.local_tokens_per_expert.data = self.local_tokens_per_expert.data.to(
++                    torch.float32
++                )
++        if getattr(self, 'global_tokens_per_expert', None) is not None:
++            if self.global_tokens_per_expert.dtype != torch.float32:
++                self.global_tokens_per_expert.data = self.global_tokens_per_expert.data.to(
++                    torch.float32
++                )
++
+ 
+     def sinkhorn_load_balancing(self, logits: torch.Tensor):
+         """Apply sinkhorn routing to the logits tensor.
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -1190,7 +1190,10 @@
+         inp = inp.view(-1, inp_shape[-1])
+ 
+         if te_general_gemm is not None and router_dtype != torch.float64:
+-            output = te_general_gemm(weight, inp, router_dtype, layout="TN", bias=bias)
++            # Cast both operands to router_dtype; TE GEMM rejects mixed-dtype inputs.
++            output = te_general_gemm(
++                weight.to(router_dtype), inp.to(router_dtype), router_dtype, layout="TN", bias=bias
++            )
+             output = output[0]
+         elif bias is None:
+             output = torch.mm(inp.to(router_dtype), weight.to(router_dtype).t())
+@@ -1202,6 +1205,7 @@
+         output = output.view(*inp_shape[:-1], -1)
+         return output
+ 
++
+     @staticmethod
+     def backward(
+         ctx, grad_output: torch.Tensor
+@@ -1223,6 +1227,8 @@
+         grad_output = grad_output.view(-1, grad_shape[-1])
+ 
+         if te_general_gemm is not None and ctx.router_dtype != torch.float64:
++            # Align grad_output too, mirroring forward, to avoid mixed-dtype TE GEMM.
++            grad_output = grad_output.to(ctx.router_dtype)
+             grad_input = te_general_gemm(
+                 weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
+             )
+@@ -1238,6 +1244,7 @@
+         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
+         grad_input = grad_input.view(*inp_shape)
+         return grad_input, grad_weight, grad_bias, None
++
+ 
+ 
+ def router_gating_linear(
+diff --git a/megatron/core/models/common/embeddings/rope_utils.py b/megatron/core/models/common/embeddings/rope_utils.py
+--- a/megatron/core/models/common/embeddings/rope_utils.py
++++ b/megatron/core/models/common/embeddings/rope_utils.py
+@@ -95,6 +95,7 @@
+     rotary_interleaved: bool = False,
+     multi_latent_attention: bool = False,
+     mscale: float = 1.0,
++    rope_fp32: bool = False,
+ ) -> Tensor:
+     """Apply rotary positional embedding to input tensor T.
+ 
+@@ -103,6 +104,9 @@
+     Args:
+         t (Tensor): Input tensor T is of shape [seq_length, ... , dim]
+         freqs (Tensor): Rotary Positional embedding tensor freq is of shape [seq_length, ..., dim]
++        rope_fp32 (bool): If True, do the rotation math in fp32 (upcast t / cos / sin),
++            then cast the rotated part back to the input dtype. Reduces bf16 rounding in
++            the RoPE apply. No effect when the input is already fp32.
+ 
+     Returns:
+         Tensor: The input tensor after applying RoPE
+@@ -117,12 +121,19 @@
+         x2 = t[..., 1::2]
+         t = torch.cat((x1, x2), dim=-1)
+ 
++    # Optionally run the rotation in fp32 for precision, then cast the result back.
++    # rope_fp32=False reproduces the original behaviour exactly (rope_dtype == t.dtype).
++    in_dtype = t.dtype
++    rope_dtype = torch.float32 if rope_fp32 else t.dtype
++    t = t.to(rope_dtype)
++
+     # first part is cosine component
+     # second part is sine component, need to change signs with _rotate_half method
+-    cos_ = (torch.cos(freqs) * mscale).to(t.dtype)
+-    sin_ = (torch.sin(freqs) * mscale).to(t.dtype)
++    cos_ = (torch.cos(freqs) * mscale).to(rope_dtype)
++    sin_ = (torch.sin(freqs) * mscale).to(rope_dtype)
+ 
+     t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
++    t = t.to(in_dtype)
+     return torch.cat((t, t_pass), dim=-1)
+ 
+ 
+@@ -183,6 +194,7 @@
+     multi_latent_attention: bool = False,
+     mscale: float = 1.0,
+     cp_group: torch.distributed.ProcessGroup = None,
++    rope_fp32: bool = False,
+ ) -> Tensor:
+     """A baseline implementation of applying RoPE for `thd` format.
+ 
+@@ -228,6 +240,7 @@
+             rotary_interleaved=rotary_interleaved,
+             multi_latent_attention=multi_latent_attention,
+             mscale=mscale,
++            rope_fp32=rope_fp32,
+         ).squeeze(1)
+     else:
+         # CASE 2: Traditional mapping without offsets
+@@ -244,6 +257,7 @@
+             rotary_interleaved=rotary_interleaved,
+             multi_latent_attention=multi_latent_attention,
+             mscale=mscale,
++            rope_fp32=rope_fp32,
+         ).squeeze(1)
+ 
+ 
+@@ -298,6 +312,7 @@
+             rotary_interleaved=config.rotary_interleaved,
+             multi_latent_attention=config.multi_latent_attention,
+             mscale=mscale,
++            rope_fp32=getattr(config, "rope_fp32", False),
+         )
+     else:
+         return _apply_rotary_pos_emb_thd(
+@@ -308,6 +323,7 @@
+             multi_latent_attention=config.multi_latent_attention,
+             mscale=mscale,
+             cp_group=cp_group,
++            rope_fp32=getattr(config, "rope_fp32", False),
+         )
+ 
+ 
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -368,6 +368,9 @@
+     bias_dropout_fusion: bool = False  # TODO: this should be bias_dropout_add_fusion?
+     """If True, uses bias dropout fusion."""
+ 
++    rope_fp32: bool = False
++    """Compute unfused rotary multiplication in FP32 before converting back."""
++
+     apply_rope_fusion: bool = False
+     """If True, use fused RoPE kernel."""
+ 
+@@ -625,6 +628,9 @@
+ 
+     moe_router_score_function: Literal['softmax', 'sigmoid'] = "softmax"
+     """Score function for MoE routing. Can be "softmax" or "sigmoid"."""
++
++    moe_router_weight_fp32: bool = False
++    """Keep router parameters in FP32 through model precision conversion."""
+ 
+     moe_router_dtype: Optional[Literal['fp32', 'fp64']] = None
+     """Data type for routing and expert output weighted averaging. Using fp32 or fp64 can

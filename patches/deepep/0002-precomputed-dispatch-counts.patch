@@ -1,0 +1,287 @@
+diff --git a/csrc/elastic/buffer.hpp b/csrc/elastic/buffer.hpp
+index 265b960..288eb7f 100644
+--- a/csrc/elastic/buffer.hpp
++++ b/csrc/elastic/buffer.hpp
+@@ -2,6 +2,7 @@
+
+ #include <cuda_runtime.h>
+ #include <memory>
++#include <limits>
+ #include <numeric>
+ #include <vector>
+ #include <pybind11/functional.h>
+@@ -723,7 +724,9 @@ public:
+              const bool& allocate_on_comm_stream,
+              const bool& do_handle_copy, const bool& do_cpu_sync,
+              const bool& do_expand, const bool& do_zero_padding,
+-             const bool& use_tma_aligned_col_major_sf) const {
++             const bool& use_tma_aligned_col_major_sf,
++             const std::optional<torch::Tensor>& precomputed_counts,
++             const std::optional<EventHandle>& counts_ready_event) const {
+         // Check SM count
+         EP_HOST_ASSERT(num_sms > 0);
+
+@@ -755,6 +758,18 @@ public:
+         EP_HOST_ASSERT((x.size(1) * x.element_size()) % sizeof(int4) == 0);
+         EP_HOST_ASSERT(num_tokens <= num_max_tokens_per_rank);
+
++        // Optional exact expanded row counts produced before dispatch. The
++        // readiness event fences the pinned D2H copy, not the payload transfer.
++        EP_HOST_ASSERT(precomputed_counts.has_value() == counts_ready_event.has_value());
++        if (precomputed_counts.has_value()) {
++            const auto& counts = precomputed_counts.value();
++            EP_HOST_ASSERT(not cached_mode and not do_cpu_sync and do_expand and expert_alignment == 1);
++            EP_HOST_ASSERT(num_local_experts <= layout::WorkspaceLayout::kNumMaxExpertsPerRank);
++            EP_HOST_ASSERT(counts.device().is_cpu() and counts.is_pinned() and counts.is_contiguous());
++            EP_HOST_ASSERT(counts.scalar_type() == torch::kInt and counts.dim() == 1);
++            EP_HOST_ASSERT(counts.numel() == num_local_experts);
++        }
++
+         // Check SF stuffs
+         int num_sf_packs = 0;
+         void* sf_ptr = nullptr;
+@@ -1014,6 +1029,25 @@ public:
+             num_recv_tokens = cached_num_recv_tokens.value();
+             num_recv_tokens_per_expert_list = cached_num_recv_tokens_per_expert_list.value();
+             num_expanded_tokens = cached_num_expanded_tokens.value();
++        } else if (precomputed_counts.has_value()) {
++            // Dispatch is already enqueued. This event belongs to the earlier
++            // count copy, so it does not wait for dispatch's host counters.
++            counts_ready_event->event->synchronize();
++            const auto* counts = precomputed_counts->data_ptr<int>();
++            const int64_t max_rows = int64_t(nccl_context->num_ranks) * num_max_tokens_per_rank *
++                                     std::min(num_topk, num_local_experts);
++            num_recv_tokens_per_expert_list.assign(counts, counts + num_local_experts);
++            int64_t total = 0;
++            for (const auto count : num_recv_tokens_per_expert_list) {
++                EP_HOST_ASSERT(count >= 0);
++                total += count;
++            }
++            EP_HOST_ASSERT(total <= max_rows and total <= std::numeric_limits<int>::max());
++            num_expanded_tokens = static_cast<int>(total);
++            // Keep the existing no-sync sentinel: the epilogue reads the true
++            // deduplicated token count from the GPU prefix sum. Only metadata
++            // uses this upper bound; the large activation buffer is exact-sized.
++            num_recv_tokens = num_max_tokens_per_rank * nccl_context->num_ranks;
+         } else if (do_cpu_sync) {
+             // Non-cached mode with sync
+             const auto start_cpu_time = std::chrono::high_resolution_clock::now();
+@@ -1143,6 +1177,7 @@ public:
+                                       num_channels,
+                                       do_expand, cached_mode,
+                                       do_zero_padding,
++                                      precomputed_counts.has_value() ? num_recv_tokens_per_expert_list.data() : nullptr,
+                                       comm_stream);
+
+         // Stream control
+diff --git a/csrc/kernels/elastic/dispatch.hpp b/csrc/kernels/elastic/dispatch.hpp
+index 3b624c6..0f4e96d 100644
+--- a/csrc/kernels/elastic/dispatch.hpp
++++ b/csrc/kernels/elastic/dispatch.hpp
+@@ -1,10 +1,12 @@
+ #pragma once
+
++#include <algorithm>
+ #include <nccl.h>
+ #include <nccl_device.h>
+
+ #include <deep_ep/common/compiled.cuh>
+ #include <deep_ep/common/exception.cuh>
++#include <deep_ep/common/layout.cuh>
+
+ #include "../../jit/compiler.hpp"
+ #include "../../jit/launch_runtime.hpp"
+@@ -253,6 +255,7 @@ public:
+         int num_recv_tokens;
+         int recv_sf_token_stride, recv_sf_hidden_stride;
+         int scaleout_rank_idx, scaleup_rank_idx;
++        const int* expected_expert_counts;
+
+         jit::LaunchArgs launch_args;
+     };
+@@ -264,7 +267,7 @@ public:
+ using namespace deep_ep::elastic;
+
+ static void __instantiate_kernel() {{
+-    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
++    auto ptr = reinterpret_cast<void*>(&dispatch_copy_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+ }}
+ )",
+                            args.do_expand, args.cached_mode, args.do_zero_padding,
+@@ -272,21 +275,31 @@ static void __instantiate_kernel() {{
+                            args.num_scaleout_ranks, args.num_scaleup_ranks,
+                            args.num_hidden_bytes, args.num_sf_packs,
+                            args.num_max_tokens_per_rank,
+-                           args.num_experts, args.num_topk, args.expert_alignment);
++                           args.num_experts, args.num_topk, args.expert_alignment, args.expected_expert_counts != nullptr);
+     }
+
+     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
+-        EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
+-                                                 args.buffer, args.workspace,
+-                                                 args.psum_num_recv_tokens_per_scaleup_rank,
+-                                                 args.psum_num_recv_tokens_per_expert,
+-                                                 args.recv_x, args.recv_sf, args.recv_topk_idx, args.recv_topk_weights,
+-                                                 args.recv_src_metadata,
+-                                                 args.channel_linked_list,
+-                                                 args.num_unaligned_recv_tokens_per_expert,
+-                                                 args.num_recv_tokens,
+-                                                 args.recv_sf_token_stride, args.recv_sf_hidden_stride,
+-                                                 args.scaleout_rank_idx, args.scaleup_rank_idx));
++        const auto launch = [&](const auto& expected_counts) {
++            EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
++                                                     args.buffer, args.workspace,
++                                                     args.psum_num_recv_tokens_per_scaleup_rank,
++                                                     args.psum_num_recv_tokens_per_expert,
++                                                     args.recv_x, args.recv_sf, args.recv_topk_idx, args.recv_topk_weights,
++                                                     args.recv_src_metadata,
++                                                     args.channel_linked_list,
++                                                     args.num_unaligned_recv_tokens_per_expert,
++                                                     args.num_recv_tokens,
++                                                     args.recv_sf_token_stride, args.recv_sf_hidden_stride,
++                                                     args.scaleout_rank_idx, args.scaleup_rank_idx, expected_counts));
++        };
++        if (args.expected_expert_counts) {
++            const int num_local_experts = args.num_experts / (args.num_scaleout_ranks * args.num_scaleup_ranks);
++            layout::ExpectedExpertCounts<true> counts{};
++            std::copy_n(args.expected_expert_counts, num_local_experts, counts.values);
++            launch(counts);
++        } else {
++            launch(layout::ExpectedExpertCounts<false>{});
++        }
+     }
+ };
+
+@@ -308,6 +321,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+                                           const int& num_channels,
+                                           const bool& do_expand, const bool& cached_mode,
+                                           const bool& do_zero_padding,
++                                          const int* expected_expert_counts,
+                                           const at::cuda::CUDAStream& stream) {
+     // Maximize shared memory utilization
+     const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
+@@ -333,6 +347,7 @@ static void launch_dispatch_copy_epilogue(void* buffer, void* workspace,
+         .num_recv_tokens = num_recv_tokens,
+         .recv_sf_token_stride = recv_sf_token_stride, .recv_sf_hidden_stride = recv_sf_hidden_stride,
+         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
++        .expected_expert_counts = expected_expert_counts,
+         .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)};
+     const auto code = DispatchCopyEpilogueRuntime::generate(args);
+     const auto runtime = jit::compiler->build("dispatch_copy_epilogue", code);
+diff --git a/csrc/python_api.cpp b/csrc/python_api.cpp
+index c8c2378..ccbb447 100644
+--- a/csrc/python_api.cpp
++++ b/csrc/python_api.cpp
+@@ -34,6 +34,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     // Register legacy buffer APIs
+     deep_ep::legacy::register_apis(m);
+
++    m.attr("supports_precomputed_dispatch_counts") = true;
++
+     // Register elastic buffer (DeepEP V2) APIs
+     deep_ep::elastic::register_apis(m);
+ }
+diff --git a/deep_ep/buffers/elastic.py b/deep_ep/buffers/elastic.py
+index a1d0c06..b29b150 100644
+--- a/deep_ep/buffers/elastic.py
++++ b/deep_ep/buffers/elastic.py
+@@ -874,7 +874,9 @@ class ElasticBuffer:
+                  do_cpu_sync: Optional[bool] = None,
+                  do_expand: bool = False,
+                  do_zero_padding: bool = False,
+-                 use_tma_aligned_col_major_sf: bool = False) \
++                 use_tma_aligned_col_major_sf: bool = False,
++                 precomputed_counts: Optional[torch.Tensor] = None,
++                 counts_ready_event: Optional[EventHandle] = None) \
+             -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+                      Optional[torch.Tensor], Optional[torch.Tensor],
+                      EPHandle, EventOverlap]:
+@@ -933,6 +935,16 @@ class ElasticBuffer:
+         num_qps = self.get_theoretical_num_qps(num_sms) if num_qps == 0 else num_qps
+         assert num_qps <= self.num_allocated_qps, f'Allocated QPs are not enough'
+
++        # Optional exact per-expert counts from a final physical assignment.
++        # The pinned tensor stays valid and unchanged from the completion of
++        # counts_ready_event until dispatch returns.
++        if (precomputed_counts is None) != (counts_ready_event is None):
++            raise ValueError('Precomputed counts require their readiness event')
++        if precomputed_counts is not None:
++            if handle is not None or not do_expand or expert_alignment not in (None, 1) or do_cpu_sync:
++                raise ValueError('Precomputed counts require uncached expanded alignment-1 dispatch without CPU sync')
++            do_cpu_sync = False
++
+         # Unpack SF
+         x, sf = x if isinstance(x, tuple) else (x, None)
+
+@@ -997,7 +1009,8 @@ class ElasticBuffer:
+                                         async_with_compute_stream, allocate_on_comm_stream,
+                                         do_handle_copy, do_cpu_sync, do_expand,
+                                         do_zero_padding,
+-                                        use_tma_aligned_col_major_sf)
++                                        use_tma_aligned_col_major_sf,
++                                        precomputed_counts, counts_ready_event)
+
+         # Create handle
+         is_cached_dispatch = handle is not None
+diff --git a/deep_ep/include/deep_ep/common/layout.cuh b/deep_ep/include/deep_ep/common/layout.cuh
+index 0e7a61e..10a19e5 100644
+--- a/deep_ep/include/deep_ep/common/layout.cuh
++++ b/deep_ep/include/deep_ep/common/layout.cuh
+@@ -176,6 +176,15 @@ struct WorkspaceLayout {
+     }
+ };
+
++// Kernel parameters used to check the allocation's exact expert counts.
++template <bool CheckCounts>
++struct ExpectedExpertCounts {};
++
++template <>
++struct ExpectedExpertCounts<true> {
++    int values[WorkspaceLayout::kNumMaxExpertsPerRank];
++};
++
+ struct TokenLayout {
+     int num_hidden_bytes, num_sf_bytes;
+     // NOTES: the top-k index is always 32-bit
+diff --git a/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh b/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
+index 94c596b..2ac7ca5 100644
+--- a/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
++++ b/deep_ep/include/deep_ep/impls/dispatch_copy_epilogue.cuh
+@@ -14,7 +14,7 @@ template <bool kDoExpand, bool kCachedMode, bool kDoZeroPadding,
+           int kNumScaleoutRanks, int kNumScaleupRanks,
+           int kNumHiddenBytes, int kNumSFPacks,
+           int kNumMaxTokensPerRank,
+-          int kNumExperts, int kNumTopk, int kExpertAlignment,
++          int kNumExperts, int kNumTopk, int kExpertAlignment, bool kCheckExpectedCounts,
+           int kNumRanks = kNumScaleoutRanks * kNumScaleupRanks,
+           int kNumThreads = kNumWarps * 32,
+           int kNumMaxTokensPerChannel = math::constexpr_ceil_div(kNumMaxTokensPerRank, kNumChannels),
+@@ -30,7 +30,8 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+                             int* num_unaligned_recv_tokens_per_expert,
+                             int num_recv_tokens,
+                             const int recv_sf_token_stride, const int recv_sf_hidden_stride,
+-                            const int scaleout_rank_idx, const int scaleup_rank_idx) {
++                            const int scaleout_rank_idx, const int scaleup_rank_idx,
++                            const __grid_constant__ layout::ExpectedExpertCounts<kCheckExpectedCounts> expected_counts) {
+     // Utils
+     const auto sm_idx = static_cast<int>(blockIdx.x), thread_idx = static_cast<int>(threadIdx.x);
+     const auto warp_idx = ptx::get_warp_idx(), lane_idx = ptx::get_lane_idx();
+@@ -59,6 +60,18 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
+     // NOTES: PDL is used, please do not use `__ldg`
+     cudaGridDependencySynchronize();
+
++    if constexpr (kCheckExpectedCounts) {
++        // Check the allocation and expert offsets before any output writes.
++        bool mismatch = false;
++        for (int expert = thread_idx; expert < kNumExpertsPerRank; expert += kNumThreads)
++            mismatch |= expected_counts.values[expert] != num_unaligned_recv_tokens_per_expert[expert];
++        if (__syncthreads_or(mismatch)) {
++            if (sm_idx == 0 and thread_idx == 0)
++                EP_DEVICE_ASSERT(false and "Precomputed dispatch counts differ from the routed counts");
++            return;
++        }
++    }
++
+     // For no CPU sync case, the number of received tokens should be read from the GPU tensor
+     if (num_recv_tokens == kNumMaxTokensPerRank * kNumRanks)
+         num_recv_tokens = psum_num_recv_tokens_per_scaleup_rank[kNumScaleupRanks - 1];

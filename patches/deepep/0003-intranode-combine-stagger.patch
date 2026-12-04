@@ -1,0 +1,27 @@
+diff --git a/deep_ep/include/deep_ep/impls/combine.cuh b/deep_ep/include/deep_ep/impls/combine.cuh
+index 19496ce..528e636 100644
+--- a/deep_ep/include/deep_ep/impls/combine.cuh
++++ b/deep_ep/include/deep_ep/impls/combine.cuh
+@@ -80,10 +80,18 @@ combine_impl(nv_bfloat16* x,
+         gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx);
+ 
+     // Do TMA writes into the remote buffers
+-    int num_tokens_per_warp = math::ceil_div(num_reduced_tokens, kNumSMs * kNumWarps);
+-    const int token_start_idx = num_tokens_per_warp * global_warp_idx;
+-    const int token_end_idx = min(token_start_idx + num_tokens_per_warp, num_reduced_tokens);
+-    for (int i = token_start_idx; i < token_end_idx; ++ i) {
++    // Assign tokens cyclically and rotate each warp's starting token.
++    constexpr int kStride = kNumSMs * kNumWarps;
++    const int num_tokens_this_warp = global_warp_idx < num_reduced_tokens ?
++        (num_reduced_tokens - 1 - global_warp_idx) / kStride + 1 : 0;
++    uint32_t phase_hash = static_cast<uint32_t>(global_warp_idx) * 0x9e3779b9u +
++                          static_cast<uint32_t>(rank_idx) * 0x85ebca6bu;
++    phase_hash ^= phase_hash >> 16;
++    const int first_iteration = num_tokens_this_warp ? phase_hash % num_tokens_this_warp : 0;
++    int i = global_warp_idx + first_iteration * kStride;
++    for (int processed = 0; processed < num_tokens_this_warp; ++ processed, i += kStride) {
++        if (i >= num_reduced_tokens)
++            i = global_warp_idx;
+         // The master slot index during dispatch
+         constexpr int kMetadataStride = 2 + kNumTopk;
+         const int src_token_idx = __ldg(src_metadata + i * kMetadataStride) % kNumMaxTokensPerRank;

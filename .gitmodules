@@ -1,0 +1,9 @@
+[submodule "3rdparty/Megatron-LM"]
+	path = 3rdparty/Megatron-LM
+	url = https://github.com/NVIDIA/Megatron-LM.git
+[submodule "3rdparty/DeepEP"]
+	path = 3rdparty/DeepEP
+	url = https://github.com/deepseek-ai/DeepEP.git
+[submodule "3rdparty/NCCL"]
+	path = 3rdparty/NCCL
+	url = https://github.com/NVIDIA/nccl.git

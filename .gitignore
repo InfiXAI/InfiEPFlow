@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.so
+*.o
+*.egg-info/
+build/
+dist/
+.cache/
+artifacts/
+/docs/
+/scripts/b1_qwen3.sh
+/scripts/local/
+.DS_Store

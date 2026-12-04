@@ -1,0 +1,276 @@
+diff --git a/megatron/core/distributed/distributed_data_parallel.py b/megatron/core/distributed/distributed_data_parallel.py
+index 55179ff..adc1812 100644
+--- a/megatron/core/distributed/distributed_data_parallel.py
++++ b/megatron/core/distributed/distributed_data_parallel.py
+@@ -196,6 +196,10 @@ class DistributedDataParallel(_BaseDataParallel):
+             pg_collection.tp = self.tp_group
+             pg_collection.dp_cp = self.dp_cp_group
+             for (param_dtype, grad_dtype), params in param_and_grad_dtype_to_params.items():
++                param_buffer_allocator = None
++                if config.moe_infiepflow and params and all(not getattr(p, 'allreduce', True) for p in params):
++                    from infiepflow.storage.registered_storage import allocate_parameter_buffer
++                    param_buffer_allocator = allocate_parameter_buffer
+                 buffers.append(
+                     _ParamAndGradBuffer(
+                         self.ddp_config,
+@@ -209,6 +213,7 @@ class DistributedDataParallel(_BaseDataParallel):
+                         param_and_grad_dtype_to_indices[(param_dtype, grad_dtype)],
+                         self.ddp_config.nccl_ub,
+                         pg_collection,
++                        param_buffer_allocator=param_buffer_allocator,
+                     )
+                 )
+
+@@ -381,6 +386,22 @@ class DistributedDataParallel(_BaseDataParallel):
+         if param_sync:
+             self.start_param_sync(force_sync=True)
+
++    def finish_param_sync_for_params(self, params):
++        """Fence selected master parameters before an out-of-module GPU reader.
++
++        infiepflow refreshes replicas before expert forward, so the usual module
++        pre-hook would otherwise wait for these all-gathers too late.
++        """
++        if not self.use_forward_hook:
++            return
++        skip_next = self.ddp_config.align_param_gather or self.overlap_param_gather_with_optimizer_step
++        seen = set()
++        for param in params:
++            bucket = self.param_to_bucket_group.get(param)
++            if bucket is not None and id(bucket) not in seen:
++                bucket.finish_param_sync(skip_next_bucket_dispatch=skip_next)
++                seen.add(id(bucket))
++
+     def _make_forward_pre_hook(self):
+         """
+         Create a forward pre-hook to wait on all-gather handles when necessary (i.e.,
+@@ -441,9 +462,17 @@ class DistributedDataParallel(_BaseDataParallel):
+                 param.grad = None
+
+                 if self.ddp_config.overlap_grad_reduce:
+-                    self.param_to_bucket_group[param].register_grad_ready(
+-                        param, self.force_all_reduce
+-                    )
++                    infiepflow_gate = getattr(param, '_infiepflow_grad_ready', None)
++                    if infiepflow_gate is None:
++                        self.param_to_bucket_group[param].register_grad_ready(
++                            param, self.force_all_reduce
++                        )
++                    else:
++                        bucket = self.param_to_bucket_group[param]
++                        force_all_reduce = self.force_all_reduce
++                        infiepflow_gate.defer(
++                            lambda: bucket.register_grad_ready(param, force_all_reduce)
++                        )
+
+         return hook
+
+@@ -519,6 +548,10 @@ class DistributedDataParallel(_BaseDataParallel):
+         calls. When overlap_grad_reduce is set to False, calls synchronous
+         communication ops.
+         """
++        if self.config.moe_infiepflow:
++            from infiepflow.runtime import wait_chunk_grads
++
++            wait_chunk_grads(self.param_to_bucket_group)
+         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+             bucket_group.start_grad_sync()
+
+diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/distributed/param_and_grad_buffer.py
+--- a/megatron/core/distributed/param_and_grad_buffer.py
++++ b/megatron/core/distributed/param_and_grad_buffer.py
+@@ -596,6 +596,7 @@
+         param_indices: List[int],
+         nccl_ub: bool,
+         pg_collection: Optional[ProcessGroupCollection] = None,
++        param_buffer_allocator=None,
+     ):
+ 
+         if pg_collection is None:
+@@ -749,6 +750,11 @@
+             assert self.numel == self.numel_unpadded
+ 
+         self.param_data = None
++        if param_buffer_allocator is not None:
++            if (not self.ddp_config.use_distributed_optimizer or self.nccl_ub
++                    or self.param_dtype != torch.bfloat16
++                    or any(is_mxfp8tensor(p) or is_float8tensor(p) for p in params)):
++                raise ValueError('Registered infiepflow buffers require BF16 distributed optimizer without nccl_ub/FP8')
+ 
+         if self.nccl_ub:
+             # If nccl_ub is True, use nccl_allocator to allocate memory for param_data/grad_data.
+@@ -794,7 +800,8 @@
+             else:
+                 # Only re-map param tensors if using distributed optimizer.
+                 if self.ddp_config.use_distributed_optimizer:
+-                    self.param_data = torch.zeros(
++                    allocate_params = param_buffer_allocator or torch.zeros
++                    self.param_data = allocate_params(
+                         self.numel,
+                         dtype=self.param_dtype,
+                         device=torch.cuda.current_device(),
+@@ -833,6 +840,8 @@
+                         # Copy tensor values (from initialization or checkpoint).
+                         param.data.detach().copy_(old_param_data)
+                         del old_param_data
++                    if param_buffer_allocator is not None:
++                        param._infiepflow_registered_buffer = self.param_data
+ 
+             param.main_grad = self._get(
+                 param.data.shape, param_start_index, buffer_type=BufferType.GRAD
+diff --git a/megatron/core/distributed/finalize_model_grads.py b/megatron/core/distributed/finalize_model_grads.py
+--- a/megatron/core/distributed/finalize_model_grads.py
++++ b/megatron/core/distributed/finalize_model_grads.py
+@@ -437,6 +437,9 @@
+         dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+ 
+     # All-reduce / reduce-scatter across DP replicas.
++    if config.moe_infiepflow:
++        from infiepflow.runtime import finish_grads
++        finish_grads()
+     if config.timers is not None:
+         config.timers('all-grads-sync', log_level=1).start(barrier=config.barrier_with_L1_time)
+     for model_chunk in model:
+diff --git a/megatron/core/tensor_parallel/random.py b/megatron/core/tensor_parallel/random.py
+--- a/megatron/core/tensor_parallel/random.py
++++ b/megatron/core/tensor_parallel/random.py
+@@ -13,6 +13,10 @@
+ from torch.cuda import device as device_ctx_manager
+ from torch.utils.checkpoint import detach_variable
+ 
++from infiepflow.integrations.megatron.context import (
++    checkpoint_forward as infiepflow_checkpoint_forward,
++    checkpoint_replay as infiepflow_checkpoint_replay,
++)
+ from megatron.core.parallel_state import (
+     get_expert_model_parallel_rank,
+     get_expert_tensor_parallel_rank,
+@@ -513,8 +517,10 @@
+         # Copy the rng states.
+         ctx.rng_states = _get_all_rng_states()
+ 
+-        with torch.no_grad():
+-            outputs = run_function(*args)
++        with infiepflow_checkpoint_forward() as plan_tape:
++            ctx.infiepflow_plan_tape = plan_tape
++            with torch.no_grad():
++                outputs = run_function(*args)
+ 
+         # Divide hidden states across model parallel group and only keep
+         # the chunk corresponding to the current rank.
+@@ -553,7 +559,7 @@
+ 
+             # Compute the forward pass.
+             detached_inputs = detach_variable(inputs)
+-            with torch.enable_grad():
++            with infiepflow_checkpoint_replay(ctx.infiepflow_plan_tape), torch.enable_grad():
+                 outputs = ctx.run_function(*detached_inputs)
+ 
+         if isinstance(outputs, torch.Tensor):
+diff --git a/megatron/core/pipeline_parallel/schedules.py b/megatron/core/pipeline_parallel/schedules.py
+--- a/megatron/core/pipeline_parallel/schedules.py
++++ b/megatron/core/pipeline_parallel/schedules.py
+@@ -483,10 +483,18 @@
+     # This results in a tensor that does not require gradients.
+     # In such cases, we intentionally skip the backward pass while preserving zero gradients.
+     if output_tensor[0].requires_grad:
+-        if config.deallocate_pipeline_outputs:
+-            custom_backward(output_tensor[0], output_tensor_grad[0])
++        # Checkpoint backward is reentrant: defer replica bucket host checks to
++        # this outer MBS boundary, before the schedule changes no_sync state.
++        if getattr(config, 'moe_infiepflow', False):
++            from infiepflow.runtime import backward_scope
++            grad_ready_scope = backward_scope()
+         else:
+-            torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
++            grad_ready_scope = contextlib.nullcontext()
++        with grad_ready_scope:
++            if config.deallocate_pipeline_outputs:
++                custom_backward(output_tensor[0], output_tensor_grad[0])
++            else:
++                torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
+ 
+     # Collect the grad of the input_tensor.
+     input_tensor_grad = [None]
+diff --git a/megatron/core/transformer/moe/moe_layer.py b/megatron/core/transformer/moe/moe_layer.py
+--- a/megatron/core/transformer/moe/moe_layer.py
++++ b/megatron/core/transformer/moe/moe_layer.py
+@@ -279,6 +279,9 @@
+         tokens and their associated probabilities to the devices hosting their assigned
+         experts.
+         """
++        infiepflow = getattr(self, 'infiepflow_runtime', None)
++        if infiepflow is not None:
++            hidden_states = infiepflow.before_dispatch(hidden_states)
+         return self.token_dispatcher.token_dispatch(hidden_states, probs)
+ 
+     @maybe_skip_or_early_return_by_cudagraph("shared_experts_compute")
+@@ -320,7 +323,11 @@
+         dispatched_input, tokens_per_expert, permuted_probs = (
+             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
+         )
+-        expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
++        infiepflow = getattr(self, 'infiepflow_runtime', None)
++        if infiepflow is None:
++            expert_output, mlp_bias = self.experts(dispatched_input, tokens_per_expert, permuted_probs)
++        else:
++            expert_output, mlp_bias = infiepflow.compute(dispatched_input, tokens_per_expert, permuted_probs)
+         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+         output = self.token_dispatcher.combine_preprocess(expert_output)
+ 
+diff --git a/megatron/training/training.py b/megatron/training/training.py
+index d61b935..3e7204e 100644
+--- a/megatron/training/training.py
++++ b/megatron/training/training.py
+@@ -199,6 +199,11 @@ from megatron.core.msc_utils import MultiStorageClientFeature, open_file
+
+
+ def destroy_global_state():
++    from infiepflow.integrations.megatron.dispatcher_v2 import destroy_buffers as destroy_deepep_buffers
++    from infiepflow.runtime import close as close_infiepflow
++
++    close_infiepflow()
++    destroy_deepep_buffers()
+     destroy_global_vars()
+     destroy_num_microbatches_calculator()
+     destroy_global_memory_buffer()
+@@ -1586,6 +1591,10 @@ def setup_model_and_optimizer(
+         torch.distributed.barrier()
+         exit()
+
++    if args.moe_infiepflow:
++        from infiepflow.runtime import initialize as initialize_infiepflow
++        initialize_infiepflow(model, get_model_config(model[0]), args.micro_batch_size * args.seq_length)
++
+     return model, optimizer, opt_param_scheduler
+
+
+@@ -1713,6 +1722,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
+     # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
+     # so we must gather across mp ranks
+     update_successful = logical_and_across_model_parallel_group(update_successful)
++    if args.moe_infiepflow:
++        from infiepflow.runtime import after_optimizer
++        after_optimizer(update_successful)
+     # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
+     # so we must gather across mp ranks
+     grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm)
+diff --git a/megatron/core/transformer/transformer_config.py b/megatron/core/transformer/transformer_config.py
+--- a/megatron/core/transformer/transformer_config.py
++++ b/megatron/core/transformer/transformer_config.py
+@@ -729,6 +729,15 @@
+     """Zero negotiates the fixed source-token capacity at buffer construction."""
+     moe_deepep_v2_route_order: Literal['v1', 'topk'] = 'v1'
+     """Preserve current rank/local-expert reduction order by default."""
++
++    moe_infiepflow: bool = False
++    """Enable online single-node expert placement and replica execution."""
++    moe_infiepflow_weight_overlap: bool = False
++    """Overlap expert-ready replica copies with packed expert GEMMs."""
++    moe_infiepflow_max_load_cap: float = 1.03
++    """Maximum per-rank planner load as a multiple of the EP group mean."""
++    moe_infiepflow_inter_node_cost: float = 3.0
++    """Reserved for inter-node scoring. Single-node scores are independent of this setting."""
+ 
+     moe_deepep_num_sms: int = 20
+     """Number of SMs to use for DeepEP."""
